@@ -1,0 +1,128 @@
+---
+name: amiga-ppc-debug
+description: Debug WarpOS (Amiga PowerPC) programs with the wosdbg agent and the wosdbg MCP server - symbolicate a crash report to file:line, or run a live gdb session (breakpoints, stepping, backtrace, locals) against Amiberry or a real CyberStorm PPC / Blizzard PPC / Sonnet over TCP, a serial cable or TF Pi's serial channel. Use it whenever a WarpOS/PPC program crashes, hangs, shows a WarpOS exception requester, gives wrong results that need stepping through, when the user says "debug the wos build", "why does the PPC version crash", "get a backtrace", "attach gdb to the Amiga", "symbolicate this crash", "wosdbg", or pastes a WOSDBG-CRASH report or a crash PC from a .wos program.
+---
+
+# Debugging WarpOS programs
+
+The pieces live in `/home/mirek/amiga/amiga-ppc-debugger-mcp` (read its
+`README.md` for the full reference):
+
+- **libwosdbg** (`guest/`): linked into the program. It catches traps, steps
+  and faults through a `powerpc.library` exception handler.
+- **wosdbg MCP server** (`host/`): tools `wos_status`, `crash_symbolicate`,
+  `emu_*`, `debug_*`. Without the MCP connection the same tools run from a
+  shell: `cd host && python3 -m wosdbg_mcp call TOOL '{"arg": ...}'` (no
+  session is kept between calls, so live debugging needs the MCP server).
+
+## 1. Make the program debuggable (once per project)
+
+1. `make -C /home/mirek/amiga/amiga-ppc-debugger-mcp/guest` builds
+   `guest/build/libwosdbg.a`.
+2. In the program: `#include "wosdbg.h"` and call
+   `wosdbg_init(WOSDBG_MODE_AUTO);` as the first thing in `main()`.
+3. In its `Makefile.warpos` (see the `amiga-wos-build` skill): add
+   `-I/home/mirek/amiga/amiga-ppc-debugger-mcp/guest/wosdbg` to the include
+   flags, the library to `WOS_EXTRA_LIBS`, and `-g` to the compile flags.
+   `-O1 -g` gives the most readable stepping; `-O2 -g` still gives
+   backtraces.
+4. Keep `build/warpos/<name>.debug.elf` next to the exe. Every tool wants it,
+   and it must come from the same link as the exe that ran.
+
+Linking the agent adds a few tens of KB to the exe and costs nothing at run
+time until a stop.
+
+## 2. Pick the mode: ENV:WOSDBG on the Amiga
+
+| Goal | `setenv WOSDBG` | Then |
+|---|---|---|
+| Find where it crashes | unset or `log` | `crash_symbolicate` |
+| Step through from the start | `tcp`, `serial` or `raw` | `debug_connect` |
+| Run normally, debug only when it crashes | `tcplate`, `seriallate`, `rawlate` | `debug_connect` after the crash |
+
+`setenv` lasts until reboot. `setenv WOSDBG_LOG Dev:wosdbg/crash.txt` moves
+the report from `T:wosdbg-crash.txt` to somewhere the host can read.
+
+## 3. Crash first: the report
+
+Start here for any crash. It is one run with no debugger attached.
+
+1. Run the program with `WOSDBG` unset. On a crash it writes the report and
+   exits. The report starts with `WOSDBG-CRASH` and ends with `WOSDBG-END`.
+2. `crash_symbolicate {elf, emu_file | report_path | report_text}`.
+3. Read the result in this order:
+   - `exception` and `fault_address`/`fault_access`: a data access near 0 is
+     a NULL pointer plus a field offset; an instruction access is a call
+     through a bad function pointer (look at `lr`, not `pc`).
+   - `pc.source` and `disassembly`: the faulting instruction and its line.
+     Match the base register of the load/store with `registers`.
+   - `backtrace`: frame `lr` is the real caller when frame 0 is a leaf
+     function. Frames after the first one "outside the program" are noise.
+4. A wrong address in a file that looks unrelated usually means the ELF is
+   not the one that ran. Rebuild, redeploy, crash again.
+
+On a CyberStorm PPC, low memory is mapped: a NULL read does not fault, it
+returns garbage, and the crash comes later. Check pointers at their source.
+
+## 4. Live session
+
+In the emulator (the server does deploy, run and connect):
+
+```
+emu_start
+debug_launch_emu {exe: ".../bin/prog.wos", elf: ".../prog.debug.elf", args: "..."}
+debug_break {location: "file.c:120"}        # or a function name
+debug_continue {timeout: 60}
+debug_backtrace / debug_locals / debug_print {expression: "*pThing"}
+debug_step {kind: "next"}                   # step, next, finish, stepi
+debug_kill                                  # or debug_detach
+```
+
+On real hardware, start the program on the Amiga yourself with `WOSDBG` set
+(a Shell, tfpi-mcp's `amiga_start`, DevBench), then:
+
+```
+debug_connect {target: "tcp:AMIGA_IP:2159", elf: ...}          # WOSDBG=tcp
+debug_connect {target: "tfpi:pi@tfpi.local", elf: ...}         # WOSDBG=raw, TF Pi
+debug_connect {target: "serial:/dev/ttyUSB0:115200", elf: ...} # WOSDBG=serial, cable
+```
+
+Use `raw` over TF Pi when the Amiga's network is not reliable: it needs no
+TCP stack on the Amiga, only the Pi reachable by ssh.
+
+Rules that save time:
+
+- The first stop is inside `wosdbg_init()`. Set breakpoints there, then
+  continue.
+- A running program cannot be interrupted. If `debug_continue` returns
+  `state: running`, use `debug_wait`; if it never stops, the breakpoint was
+  not on the path. For a hang, build `wosdbg_break()` into the suspect loop,
+  or bisect with breakpoints.
+- `<optimized out>`: rebuild that file with `-O1 -g` (or `-O0`), or read the
+  register from the disassembly (`debug_disassemble`, `debug_registers`).
+- After a crash stop (`SIGSEGV`, `SIGILL`, `SIGBUS`) the program cannot
+  usefully continue: inspect, then `debug_kill`.
+- `debug_gdb` runs any other gdb command (`watch` is not supported;
+  `finish`, `until`, `info frame`, `ptype`, `x/s` are).
+
+## 5. New board or new powerpc.library: run the spike
+
+Before trusting the agent on hardware it has not run on, copy
+`guest/build/spike.wos` there and run it. `SPIKE PASS` means the handler
+can stop, edit, single-step and resume a task. `SPIKE FAIL` or a WarpOS
+exception requester means that library handles `SetExcHandler` contexts
+differently: stop and report the printed lines; do not debug with it.
+
+## Troubleshooting
+
+| Symptom | Cause / fix |
+|---|---|
+| `cannot reach the agent at tcp:...` | Program not started, `WOSDBG` not set in that Shell, no bsdsocket.library, or another program still holds port 2159 (`setenv WOSDBG tcp:2160`) |
+| `the agent did not report its section anchors` | The program does not link libwosdbg, or something else answers on that port |
+| `has no symbol wosdbg_anchor_...` | The ELF given is not a debug ELF of a program linked with libwosdbg |
+| Backtrace is one frame, or lines are nonsense | Stale ELF: it must be from the same link as the exe |
+| `the wosdbg agent does not answer on this link` (serial, tfpi) | Program not waiting in raw/serial mode; wrong baud; on TF Pi, a314d not running or firmware without the serial port |
+| Emulator: program prints nothing for many seconds | The emulated serial port is attached and a guest program blocks on it: use `tools/emu/wos-xephyr.uae` (serial detached), or stop that program |
+| Emulator: `emu_stop` takes 5 s | Amiberry ignores SIGTERM while the agent waits in accept; run.sh then kills it |
+| WarpOS exception requester instead of a report | The fault was in a task the program created (no handler there), or inside the agent itself |
+| No report file after a crash | `T:` not writable or the crash destroyed newlib's state; read stderr, or use `tcplate` and attach |

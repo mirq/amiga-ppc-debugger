@@ -1,0 +1,6 @@
+guest/build/
+tools/gdb/root/
+tools/emu/*.log
+__pycache__/
+.venv/
+*.pyc
