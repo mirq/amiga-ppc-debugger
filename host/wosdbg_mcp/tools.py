@@ -9,9 +9,23 @@ from .elfsyms import ElfError
 
 INSTRUCTIONS = """wosdbg: source-level debugger and crash analyser for WarpOS (Amiga PowerPC) programs.
 
-REQUIREMENT. The program must link libwosdbg.a and call wosdbg_init(WOSDBG_MODE_AUTO) first thing in
-main(). Every tool that takes "elf" wants the build's *.debug.elf from the SAME link as the exe that
-ran (stale ELF = wrong lines). Start with wos_status if anything is unclear.
+BUILD - making a program debuggable (once per project; wos_build_info returns these lines with the
+real paths filled in, and says whether libwosdbg.a is built):
+  1. Source: #include "wosdbg.h" and call wosdbg_init(WOSDBG_MODE_AUTO); as the first statement of
+     main(). C and C++ both work. Optional: wosdbg_break(); wherever a fixed breakpoint is wanted.
+  2. Compile every file with -g and the agent's include dir; -O1 gives readable stepping and locals,
+     -O2 still gives correct backtraces and lines but many "<optimized out>" values.
+  3. Link <repo>/guest/build/libwosdbg.a before the runtime libraries.
+  4. Do NOT strip the link output: keep the *.debug.elf. The .wos exe is made from a copy without
+     DWARF, so the exe stays small; only the host needs the debug ELF.
+  With a Makefile.warpos from the amiga-wos-build skill no edit is needed:
+     make -f Makefile.warpos OPT_FLAGS="-O1 -g" EXTRA_CFLAGS="-I<repo>/guest/wosdbg" \
+          EXTRA_CXXFLAGS="-I<repo>/guest/wosdbg" WOS_EXTRA_LIBS="<repo>/guest/build/libwosdbg.a <project's own libs>"
+     -> bin/NAME.wos (run this) and build/warpos/NAME.debug.elf (pass this as "elf").
+  Changing flags rebuilds everything. A release build simply omits these variables; if the call to
+  wosdbg_init() stays in, wrap it in #ifdef or keep linking the library.
+Every tool that takes "elf" wants the *.debug.elf from the SAME link as the exe that ran (stale ELF =
+wrong lines). Start with wos_status if anything is unclear.
 
 MODE. The program reads ENV:WOSDBG on the Amiga when it starts (setenv WOSDBG <value>):
   unset / log       crash -> report in T:wosdbg-crash.txt (or the file in ENV:WOSDBG_LOG), then exit
@@ -86,6 +100,25 @@ class Tools:
             "symbols": session.elf.path if session.elf else None,
         }
         return out
+
+    def wos_build_info(self):
+        guest = config.ROOT / "guest"
+        include, library = guest / "wosdbg", guest / "build" / "libwosdbg.a"
+        return {
+            "library": str(library),
+            "library_built": library.exists(),
+            "build_library": f"make -C {guest}" + ("" if library.exists() else "   <- run this first"),
+            "include_dir": str(include),
+            "source": ['#include "wosdbg.h"', "wosdbg_init(WOSDBG_MODE_AUTO);   /* first statement of main() */",
+                       "wosdbg_break();                   /* optional: a breakpoint compiled in */"],
+            "compile_flags": f"-g -O1 -I{include}",
+            "link": f"{library} before the runtime libraries; keep the unstripped link output (*.debug.elf)",
+            "makefile_warpos": (f'make -f Makefile.warpos OPT_FLAGS="-O1 -g" EXTRA_CFLAGS="-I{include}" '
+                                f'EXTRA_CXXFLAGS="-I{include}" WOS_EXTRA_LIBS="{library}"'),
+            "makefile_warpos_note": "WOS_EXTRA_LIBS on the command line replaces the makefile's own value: "
+                                    "append the project's libraries (-lz ...) after libwosdbg.a.",
+            "outputs": {"exe": "bin/NAME.wos", "elf": "build/warpos/NAME.debug.elf (pass as 'elf' to the tools)"},
+        }
 
     # ---- crash reports -----------------------------------------------------------
 
@@ -274,6 +307,12 @@ SPECS = {
         "Check the setup before anything else: cross toolchain tools found, which gdb is used, whether the "
         "emulator runs, the host directory shared with the emulator, and the debug session (connected, "
         "target, running/stopped, loaded symbols). No arguments."),
+
+    "wos_build_info": _s(
+        "How to build a WarpOS program so it can be debugged: the exact include directory, library path, "
+        "source lines to add, compiler flags and the ready-to-run make command for a Makefile.warpos, with "
+        "this installation's paths; also whether libwosdbg.a is built yet. Call it before the first debug "
+        "build of a project. No arguments."),
 
     "crash_symbolicate": _s(
         "Post-mortem analysis. Turns a WOSDBG-CRASH report (written by the program when it crashes with "

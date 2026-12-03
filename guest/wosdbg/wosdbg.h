@@ -15,6 +15,10 @@
 #include <exec/types.h>
 #include <powerpc/powerpc.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /** What the stop hook wants the task to do next. */
 enum {
 	WOSDBG_CONTINUE = 0, /**< Run on from the (possibly changed) context. */
@@ -71,5 +75,9 @@ ULONG wosdbg_write_mem(ULONG ulAddr, const UBYTE *pSrc, ULONG ulLen);
 
 /** Name of an exception from its EXCF_* mask (or bit number). */
 const char *wosdbg_exc_name(ULONG ulExcId);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif // _WOSDBG_WOSDBG_H_

@@ -31,21 +31,48 @@ make -C guest            # build/libwosdbg.a, spike.wos, crashtest.wos, iotest.w
 make -C guest CPU=604e
 ```
 
-## Use it in a program
+## Build a program so it can be debugged
 
-```c
-#include "wosdbg.h"
+1. In the source (C or C++):
 
-int main(int argc, char **argv)
-{
-	wosdbg_init(WOSDBG_MODE_AUTO);	/* reads ENV:WOSDBG */
-	...
-}
+   ```c
+   #include "wosdbg.h"
+
+   int main(int argc, char **argv)
+   {
+   	wosdbg_init(WOSDBG_MODE_AUTO);	/* first statement; reads ENV:WOSDBG */
+   	...
+   }
+   ```
+
+   `wosdbg_break();` anywhere is a breakpoint compiled in.
+
+2. Compile every file with `-g` and `-I<repo>/guest/wosdbg`. `-O1` gives
+   readable stepping and locals. `-O2` still gives correct backtraces and
+   lines, but many values show as `<optimized out>`.
+3. Link `<repo>/guest/build/libwosdbg.a` before the runtime libraries.
+4. Don't strip the link output. Keep the `*.debug.elf`: the host tools need
+   it, and it must come from the same link as the exe that runs. The `.wos`
+   exe is converted from a copy without DWARF, so it stays small.
+
+With a `Makefile.warpos` from the `amiga-wos-build` skill no edit is needed:
+
+```sh
+W=/path/to/amiga-ppc-debugger-mcp/guest
+make -f Makefile.warpos OPT_FLAGS="-O1 -g" \
+     EXTRA_CFLAGS="-I$W/wosdbg" EXTRA_CXXFLAGS="-I$W/wosdbg" \
+     WOS_EXTRA_LIBS="$W/build/libwosdbg.a"
 ```
 
-Add `-I<repo>/guest/wosdbg` to the compile flags and `<repo>/guest/build/libwosdbg.a`
-before the runtime libraries of the link. Keep the build's `*.debug.elf`
-(the `amiga-wos-build` makefile already does): the host needs it.
+This gives `bin/NAME.wos` (run it on the Amiga) and
+`build/warpos/NAME.debug.elf` (give it to the tools as `elf`). Changing the
+flags rebuilds every object. `WOS_EXTRA_LIBS` on the command line replaces
+the makefile's own value, so append the project's libraries (`-lz` ...)
+after `libwosdbg.a`. The `wos_build_info` tool prints these lines with the
+real paths.
+
+A release build leaves the variables out. Then either keep linking the
+library or put the `wosdbg_init()` call under an `#ifdef`.
 
 `ENV:WOSDBG` on the Amiga picks the mode:
 
@@ -72,7 +99,7 @@ From a shell: `cd host && python3 -m wosdbg_mcp tools`, and
 
 | Group | Tools |
 |---|---|
-| Status | `wos_status` |
+| Status, build | `wos_status`, `wos_build_info` |
 | Crash reports | `crash_symbolicate` |
 | Emulator | `emu_start`, `emu_stop`, `emu_screenshot`, `emu_type`, `emu_keys`, `emu_deploy`, `emu_run`, `emu_read_file` |
 | Debugger | `debug_launch_emu`, `debug_connect`, `debug_break`, `debug_delete`, `debug_breakpoints`, `debug_continue`, `debug_wait`, `debug_step`, `debug_backtrace`, `debug_locals`, `debug_print`, `debug_registers`, `debug_memory`, `debug_disassemble`, `debug_source`, `debug_gdb`, `debug_kill`, `debug_detach` |

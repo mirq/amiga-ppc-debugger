@@ -15,22 +15,35 @@ The pieces live in `/home/mirek/amiga/amiga-ppc-debugger-mcp` (read its
   shell: `cd host && python3 -m wosdbg_mcp call TOOL '{"arg": ...}'` (no
   session is kept between calls, so live debugging needs the MCP server).
 
-## 1. Make the program debuggable (once per project)
+## 1. Build the program so it can be debugged (once per project)
+
+`wos_build_info` returns everything below with the real paths.
 
 1. `make -C /home/mirek/amiga/amiga-ppc-debugger-mcp/guest` builds
-   `guest/build/libwosdbg.a`.
-2. In the program: `#include "wosdbg.h"` and call
-   `wosdbg_init(WOSDBG_MODE_AUTO);` as the first thing in `main()`.
-3. In its `Makefile.warpos` (see the `amiga-wos-build` skill): add
-   `-I/home/mirek/amiga/amiga-ppc-debugger-mcp/guest/wosdbg` to the include
-   flags, the library to `WOS_EXTRA_LIBS`, and `-g` to the compile flags.
-   `-O1 -g` gives the most readable stepping; `-O2 -g` still gives
-   backtraces.
-4. Keep `build/warpos/<name>.debug.elf` next to the exe. Every tool wants it,
-   and it must come from the same link as the exe that ran.
+   `guest/build/libwosdbg.a` (once).
+2. In the program (C or C++): `#include "wosdbg.h"` and
+   `wosdbg_init(WOSDBG_MODE_AUTO);` as the first statement of `main()`.
+3. Build with debug info and the agent linked in. A `Makefile.warpos` from the
+   `amiga-wos-build` skill needs no edit:
 
-Linking the agent adds a few tens of KB to the exe and costs nothing at run
-time until a stop.
+   ```sh
+   W=/home/mirek/amiga/amiga-ppc-debugger-mcp/guest
+   make -f Makefile.warpos OPT_FLAGS="-O1 -g" \
+        EXTRA_CFLAGS="-I$W/wosdbg" EXTRA_CXXFLAGS="-I$W/wosdbg" \
+        WOS_EXTRA_LIBS="$W/build/libwosdbg.a"
+   ```
+
+   `WOS_EXTRA_LIBS` given this way replaces the makefile's value: append the
+   project's own libraries after `libwosdbg.a`. For another build system:
+   `-g -I$W/wosdbg` on every compile, the library before the runtime
+   libraries, and no stripping of the link output.
+4. The outputs are `bin/NAME.wos` (the exe) and `build/warpos/NAME.debug.elf`.
+   Every tool wants that ELF, and it must come from the same link as the exe
+   that ran.
+
+`-O1 -g` gives the most readable stepping; `-O2 -g` still gives backtraces
+but many `<optimized out>` values. Linking the agent adds a few tens of KB to
+the exe and costs nothing at run time until a stop.
 
 ## 2. Pick the mode: ENV:WOSDBG on the Amiga
 
