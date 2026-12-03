@@ -112,8 +112,9 @@ debug_connect {target: "serial:/dev/ttyUSB0:115200", elf: ...}  # cable
 ```
 
 Use TCP whenever the Amiga has a network: a step takes under a second. The
-Amiga's address is in `ShowNetStatus` (192.168.2.2 on the `A314Eth`
-interface of the TF4060 machine). `tfpi:` is the fallback when it has none:
+Amiga's address is in `ShowNetStatus`. The TF4060 machine is 192.168.100.68
+on the LAN (`tcp:192.168.100.68:2159`); `sshtcp:` is for an Amiga behind the
+Pi's NAT (192.168.2.2). `tfpi:` is the fallback when it has none:
 it works, but connecting takes about 45 s and a step or backtrace 10 to 30 s,
 so set one well-placed breakpoint and ask for little.
 
