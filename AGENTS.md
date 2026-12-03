@@ -22,6 +22,8 @@ library only). Read `README.md` first.
   and its schema), `gdbmi.py` (gdb session), `proxy.py` (serial-like links),
   `crash.py`, `elfsyms.py`, `emu.py`, `config.py` (`WOSDBG_*` variables).
 - `tools/emu/`: Amiberry in Xephyr. `tools/setup-gdb.sh`.
+- `docs/tf4060.md`: what was tested on the real A4000/TF4060 machine and how
+  to repeat it. Update it when a hardware test is run again.
 - `skills/amiga-ppc-debug/`: the skill; a copy is installed in
   `~/.claude/skills/`. Change both.
 

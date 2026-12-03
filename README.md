@@ -165,7 +165,8 @@ with a timeout, about three runs in ten. Restart the emulator
 (`emu_start {restart: true}`) and run again.
 
 **Real hardware**: A4000, TF4060, TF Pi, a PowerPC card on a Prometheus PCI
-board, powerpc.library 17.15 (12/22/2024):
+board, powerpc.library 17.15 (12/22/2024). The full record, with timings and
+the commands to repeat it, is in [docs/tf4060.md](docs/tf4060.md).
 
 - `spike.wos` prints `SPIKE PASS`.
 - Crash report of an illegal instruction, resolved to file:line.
