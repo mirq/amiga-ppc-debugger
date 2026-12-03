@@ -91,17 +91,40 @@ debug_step {kind: "next"}                   # step, next, finish, stepi
 debug_kill                                  # or debug_detach
 ```
 
-On real hardware, start the program on the Amiga yourself with `WOSDBG` set
-(a Shell, tfpi-mcp's `amiga_start`, DevBench), then:
+On real hardware, copy the exe to the Amiga, start it there with `WOSDBG`
+set, then connect. With tfpi-mcp on the TF Pi:
+
+```sh
+scp bin/prog.wos USER@PI:a314shared/                       # PI0: on the Amiga
+ssh USER@PI "tfpi-mcp call amiga_run '{\"command\": \"copy PI0:prog.wos Work:\"}'"
+ssh USER@PI "tfpi-mcp call amiga_run '{\"command\": \"setenv WOSDBG tcp\"}'"
+ssh USER@PI "tfpi-mcp call amiga_start '{\"command\": \"Work:prog.wos\", \"mode\": \"shell\"}'"
+```
+
+(Keep the single quotes inside the double quotes, or the remote shell eats
+the JSON. Run binaries from `Work:`; `PI0:` is slow.)
 
 ```
-debug_connect {target: "tcp:AMIGA_IP:2159", elf: ...}          # WOSDBG=tcp
-debug_connect {target: "tfpi:pi@tfpi.local", elf: ...}         # WOSDBG=raw, TF Pi
-debug_connect {target: "serial:/dev/ttyUSB0:115200", elf: ...} # WOSDBG=serial, cable
+debug_connect {target: "sshtcp:USER@PI:192.168.2.2", elf: ...}  # WOSDBG=tcp, Amiga behind the Pi
+debug_connect {target: "tcp:AMIGA_IP:2159", elf: ...}           # WOSDBG=tcp, Amiga on the LAN
+debug_connect {target: "tfpi:USER@PI", elf: ...}                # WOSDBG=raw, no Amiga network
+debug_connect {target: "serial:/dev/ttyUSB0:115200", elf: ...}  # cable
 ```
 
-Use `raw` over TF Pi when the Amiga's network is not reliable: it needs no
-TCP stack on the Amiga, only the Pi reachable by ssh.
+Use TCP whenever the Amiga has a network: a step takes under a second. The
+Amiga's address is in `ShowNetStatus` (192.168.2.2 on the `A314Eth`
+interface of the TF4060 machine). `tfpi:` is the fallback when it has none:
+it works, but connecting takes about 45 s and a step or backtrace 10 to 30 s,
+so set one well-placed breakpoint and ask for little.
+
+End every hardware session with `debug_kill`, or continue until
+`state: exited`. A program left waiting for the debugger stays on the Amiga
+until a reboot (`Reboot` in a Shell).
+
+On the Prometheus/PCI PowerPC card a wild pointer does not fault: the store
+succeeds or the machine hangs. No crash report there does not mean the
+pointer was good. The agent itself refuses to read addresses outside the
+system's RAM (`Cannot access memory at address ...` is that refusal).
 
 Rules that save time:
 
@@ -130,6 +153,7 @@ differently: stop and report the printed lines; do not debug with it.
 
 | Symptom | Cause / fix |
 |---|---|
+| Hardware: every tool times out after one bad session | The program is still on the Amiga, stuck or waiting: reboot it, then start again |
 | `cannot reach the agent at tcp:...` | Program not started, `WOSDBG` not set in that Shell, no bsdsocket.library, or another program still holds port 2159 (`setenv WOSDBG tcp:2160`) |
 | `the agent did not report its section anchors` | The program does not link libwosdbg, or something else answers on that port |
 | `has no symbol wosdbg_anchor_...` | The ELF given is not a debug ELF of a program linked with libwosdbg |

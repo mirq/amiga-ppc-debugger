@@ -2,6 +2,7 @@
 
 Targets:
     tcp:HOST:PORT              the agent's TCP port (ENV:WOSDBG tcp)
+    sshtcp:USER@GW:HOST[:PORT] the same, through an ssh host (Amiga behind a TF Pi)
     serial:/dev/ttyUSB0[:BAUD] a serial cable (ENV:WOSDBG serial or raw)
     rawtcp:HOST:PORT           a serial port served over TCP (an emulator's)
     tfpi:USER@HOST             TF Pi's serial channel over ssh (ENV:WOSDBG raw)
@@ -69,9 +70,19 @@ def target_command(target):
         # A lost packet is resent after remotetimeout: keep that short on lines that lose bytes.
         return ["set remotetimeout 10",
                 f"target remote | {shlex.quote(sys.executable)} {shlex.quote(str(proxy))} {shlex.quote(target)}"]
+    if kind == "sshtcp":
+        # USER@GATEWAY:HOST:PORT - the agent's TCP port, reached through an ssh host
+        # (an Amiga whose network runs through the TF Pi: sshtcp:pi@tfpi:192.168.2.2:2159).
+        gateway, _, rest = rest.partition(":")
+        host, _, port = rest.rpartition(":")
+        if not host:
+            host, port = rest, str(config.DEFAULT_PORT)
+        if not gateway or not host:
+            raise GdbError("sshtcp target: sshtcp:USER@GATEWAY:AMIGA_IP[:PORT]")
+        return [f"target remote | ssh -o BatchMode=yes -W {shlex.quote(host + ':' + port)} {shlex.quote(gateway)}"]
     if kind == "pipe":
         return [f"target remote | {rest}"]
-    raise GdbError(f"unknown target '{target}': use tcp:HOST:PORT, serial:DEVICE[:BAUD], rawtcp:HOST:PORT, tfpi:USER@HOST or pipe:COMMAND")
+    raise GdbError(f"unknown target '{target}': use tcp:HOST:PORT, sshtcp:USER@GATEWAY:HOST[:PORT], serial:DEVICE[:BAUD], rawtcp:HOST:PORT, tfpi:USER@HOST or pipe:COMMAND")
 
 
 class Session:

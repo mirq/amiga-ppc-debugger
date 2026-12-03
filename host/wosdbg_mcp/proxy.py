@@ -91,8 +91,41 @@ def packet(body):
     return b"$" + body + b"#" + f"{sum(body) & 255:02x}".encode()
 
 
+class EchoFilter:
+    """Removes the link's echo of what was sent.
+
+    On a TF4060 the firmware keeps a Shell on the serial port. It cannot be
+    closed, and it echoes every character typed at it, so each packet sent
+    to the agent comes back in the log. The filter remembers what was sent
+    and drops the same bytes, in order, from what comes back. A byte the
+    agent sends that happens to equal the next expected echo byte is dropped
+    in its place and the echo passes instead: the stream is the same.
+    Expected bytes that never come back (the Shell's line is full) expire.
+    """
+
+    def __init__(self):
+        self.pending = []           # [byte, time sent]
+
+    def sent(self, data):
+        now = time.time()
+        self.pending.extend([byte, now] for byte in data)
+
+    def received(self, data):
+        now = time.time()
+        while self.pending and now - self.pending[0][1] > 3.0:
+            self.pending.pop(0)
+        out = bytearray()
+        for byte in data:
+            if self.pending and self.pending[0][0] == byte:
+                self.pending.pop(0)
+            else:
+                out.append(byte)
+        return bytes(out)
+
+
 def sync(read_fd, write_fd, timeout=60):
-    """Sends the nonce query until its echo comes back; drops all else."""
+    """Sends the nonce query until the agent's answer comes back; drops all
+    else. Returns None on failure, else whether the link echoes."""
     nonce = os.urandom(6).hex().encode()
     want = b"$WosdbgSync:" + nonce + b"#"
     deadline = time.time() + timeout
@@ -107,7 +140,7 @@ def sync(read_fd, write_fd, timeout=60):
             continue
         data = os.read(read_fd, 4096)
         if not data:
-            return False
+            return None
         seen = (seen + data)[-4096:]
         at = seen.find(want)
         if at >= 0:
@@ -120,8 +153,8 @@ def sync(read_fd, write_fd, timeout=60):
                     if os.read(read_fd, 4096):
                         os.write(write_fd, b"+")
                         quiet = time.time() + 1.0
-            return True
-    return False
+            return b"$qWosdbg.Sync:" + nonce in seen
+    return None
 
 
 def first_packet(data):
@@ -130,21 +163,31 @@ def first_packet(data):
     return data[:end + 3] if end >= 0 else data
 
 
-def relay(read_fd, write_fd):
+def relay(read_fd, write_fd, echoes):
+    echo = EchoFilter() if echoes else None
+
+    def send(data):
+        if echo:
+            echo.sent(data)
+        os.write(write_fd, data)
+
     if select.select([0], [], [], 0)[0]:
-        os.write(write_fd, first_packet(os.read(0, 65536)))
+        send(first_packet(os.read(0, 65536)))
     while True:
         ready, _, _ = select.select([0, read_fd], [], [])
         if 0 in ready:
             data = os.read(0, 4096)
             if not data:
                 return
-            os.write(write_fd, data)
+            send(data)
         if read_fd in ready:
             data = os.read(read_fd, 4096)
             if not data:
                 return
-            os.write(1, data)
+            if echo:
+                data = echo.received(data)
+            if data:
+                os.write(1, data)
 
 
 def main(argv):
@@ -152,9 +195,10 @@ def main(argv):
         sys.exit(__doc__)
     read_fd, write_fd, cleanup = open_link(argv[0])
     try:
-        if not sync(read_fd, write_fd):
+        echoes = sync(read_fd, write_fd)
+        if echoes is None:
             sys.exit("the wosdbg agent does not answer on this link: is the program stopped and waiting (ENV:WOSDBG raw or serial)?")
-        relay(read_fd, write_fd)
+        relay(read_fd, write_fd, echoes)
     finally:
         cleanup()
 

@@ -109,6 +109,7 @@ From a shell: `cd host && python3 -m wosdbg_mcp tools`, and
 | Target | Link | Amiga side |
 |---|---|---|
 | `tcp:HOST:PORT` | the agent's TCP port | `WOSDBG=tcp` |
+| `sshtcp:USER@GATEWAY:AMIGA_IP[:PORT]` | the same through an ssh host (an Amiga whose network runs through a TF Pi) | `WOSDBG=tcp` |
 | `serial:/dev/ttyUSB0[:BAUD]` | a null-modem cable | `WOSDBG=serial` or `raw` |
 | `rawtcp:HOST:PORT` | a serial port served over TCP (Amiberry's `serial_port=TCP://...`) | `WOSDBG=serial` or `raw` |
 | `tfpi:USER@HOST` | TF Pi's serial channel (a314d's `serial.log` and `tty`), over ssh | `WOSDBG=raw` |
@@ -153,30 +154,54 @@ mounted as `Dev:` (`~/Amiberry/share/Dev/wosdbg` = `Dev:wosdbg`).
 
 ## Tested, and not yet
 
-Tested under Amiberry 8.4.2 (QEMU PPC plugin, CyberStorm PPC, WarpOS):
+**Amiberry 8.4.2** (QEMU PPC plugin, CyberStorm PPC, WarpOS powerpc.library):
 crash reports, TCP and raw-serial debugging, breakpoints, stepping,
 backtraces, locals.
 
-Known problem: under Amiberry a PPC program now and then stalls in a 68k
-call (also programs without the agent, most often during file output to the
-shared host directory). The e2e test then fails with a timeout; of its last
-eight runs six passed. Restart the emulator (`emu_start {restart: true}`) and
-run again.
+Known problem there: a PPC program now and then stalls in a 68k call (also
+programs without the agent), most often the first program after boot or
+during file output to the shared host directory. The e2e test then fails
+with a timeout, about three runs in ten. Restart the emulator
+(`emu_start {restart: true}`) and run again.
+
+**Real hardware**: A4000, TF4060, TF Pi, a PowerPC card on a Prometheus PCI
+board, powerpc.library 17.15 (12/22/2024):
+
+- `spike.wos` prints `SPIKE PASS`.
+- Crash report of an illegal instruction, resolved to file:line.
+- Live session over TCP (`sshtcp:` through the Pi): breakpoint, backtrace,
+  print, locals, next, finish, registers, run to exit. Under a second per
+  step.
+- The same over `tfpi:` (raw serial). It works, but slowly: 45 s to connect
+  and 10 to 30 s for a step or a backtrace. The TF4060 firmware keeps a Shell
+  on that serial port. Its echo is filtered out, but characters still get
+  lost and are resent after a timeout.
+
+What that hardware showed:
+
+- A wild pointer does not fault there. A store to `0xDEADBEEC` succeeds
+  silently, so `crashtest wild` does not crash.
+- A read of address 0 from the PowerPC never returns. The agent therefore
+  only touches memory in exec's memory list; on a card with memory of its
+  own (MEMF_PPC) that is 32-bit RAM only.
 
 Not tested yet:
 
-- Any real board. The agent depends on `SetExcHandler` with
-  `EXCF_LARGECONTEXT` passing context changes back (pc, r1, MSR[SE]). The
-  original powerpc.library does that under emulation; SonnetAmiga's
-  library may differ. Run `spike.wos` first: its last line is `SPIKE PASS`
-  or `SPIKE FAIL`.
-- `tfpi:` (needs a TF Pi) and `serial:` with a real cable.
-- The `serial.device` transport.
+- CyberStorm PPC and Blizzard PPC hardware. Run `spike.wos` first: its last
+  line is `SPIKE PASS` or `SPIKE FAIL`.
+- `serial:` with a real cable.
+- The `serial.device` transport. It uses the SDK's `IOExtSer` structure
+  directly, and the SDK's exec structures turned out not to be laid out for
+  the 68k in at least one place, so expect it to need work.
 
 ## Limits
 
 - A running program cannot be interrupted from gdb. Set breakpoints while it
   is stopped, or build `wosdbg_break()` in.
+- A program left waiting for the debugger (the session died, nobody
+  connected) stays on the Amiga until it is killed through a new session or
+  the machine is rebooted. In `raw` mode it polls the serial port meanwhile.
+- Memory outside the system's RAM cannot be read or written (see above).
 - One task. Tasks the program creates don't have the handler.
 - Software breakpoints only. No watchpoints.
 - Only PowerPC code is seen. A stop never lands inside a 68k call.

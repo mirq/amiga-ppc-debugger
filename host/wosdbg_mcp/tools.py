@@ -50,10 +50,24 @@ WORKFLOW B - live debugging in the emulator:
   6. debug_kill (end the program) or debug_detach (let it run on)
 
 WORKFLOW C - live debugging on real hardware:
-  1. Start the program on the Amiga with WOSDBG set (a Shell, tfpi-mcp, DevBench).
-  2. debug_connect {target, elf} with target tcp:AMIGA_IP:2159 (WOSDBG=tcp),
-     tfpi:USER@PI_HOST (WOSDBG=raw, TF Pi over ssh) or serial:/dev/ttyUSB0:115200 (cable).
+  1. Copy the exe to the Amiga and start it there with WOSDBG set (a Shell, DevBench, or tfpi-mcp:
+     amiga_run "setenv WOSDBG tcp", then amiga_start the program with mode=shell).
+  2. debug_connect {target, elf}. Prefer TCP, it is fast (under a second per step):
+       tcp:AMIGA_IP:2159                 Amiga reachable directly                    (WOSDBG=tcp)
+       sshtcp:USER@PI_HOST:AMIGA_IP      Amiga's network goes through a TF Pi         (WOSDBG=tcp);
+                                         its address is in ShowNetStatus (often 192.168.2.2)
+       tfpi:USER@PI_HOST                 no network on the Amiga needed               (WOSDBG=raw);
+                                         slow: tens of seconds per step, keep sessions short
+       serial:/dev/ttyUSB0:115200        null-modem cable                   (WOSDBG=serial or raw)
   3. Continue as in B from step 3.
+  4. Always end with debug_kill or let the program exit (debug_continue until state=exited): a program
+     left waiting for the debugger stays on the Amiga until it is rebooted.
+
+MEMORY. The agent only reads and writes the system's RAM (exec's memory list; on CyberStorm/Blizzard
+PPC also chip memory and the ROM). Other addresses return an error rather than being touched, because
+on real hardware such a read can hang the machine. On PCI PowerPC cards (Sonnet etc.) a wild pointer
+in the PROGRAM often does not fault either: it reads garbage or hangs, so a missing crash report does
+not mean the pointer was valid.
 
 READING RESULTS. Run-control tools (debug_continue, debug_step, debug_wait) return "state":
   stopped  - "frame" says where; "reason"/"signal_name" say why (breakpoint-hit, end-stepping-range,
@@ -394,9 +408,12 @@ SPECS = {
         "or raw, or crashed in a *late mode) and load symbols. Use it for real hardware, or to re-attach "
         "after debug_detach. Returns where the program is stopped. Replaces any existing session.",
         {"target": _p("string", "Where the agent is: 'tcp:HOST:PORT' (WOSDBG=tcp, default port 2159); "
+                                "'sshtcp:USER@GATEWAY:AMIGA_IP[:PORT]' (the same through an ssh host, for an Amiga "
+                                "whose network runs through a TF Pi, e.g. sshtcp:pi@tfpi.local:192.168.2.2); "
                                 "'serial:/dev/ttyUSB0:115200' (cable; WOSDBG=serial or raw); "
                                 "'rawtcp:HOST:PORT' (a serial port served over TCP, e.g. Amiberry's 1236); "
-                                "'tfpi:USER@HOST' (TF Pi's serial channel over ssh; WOSDBG=raw); "
+                                "'tfpi:USER@HOST' (TF Pi's serial channel over ssh; WOSDBG=raw; works without "
+                                "any network on the Amiga but is slow: tens of seconds per step); "
                                 "'pipe:COMMAND' (any command whose stdin/stdout is the link)."),
          "elf": ELF,
          "timeout": _p("number", "Seconds to keep trying while the program is still loading (default 60).")},

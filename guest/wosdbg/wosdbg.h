@@ -62,7 +62,9 @@ void wosdbg_set_hook(tWosDbgHook cbHook);
 #define wosdbg_break() __asm__ __volatile__("trap")
 
 /**
- * Reads memory without faulting.
+ * Reads memory without faulting. Only the system's RAM (exec's memory
+ * list) is touched, plus chip memory and the Kickstart ROM on cards that
+ * share the Amiga's address space; other addresses count as inaccessible.
  * @return Number of bytes read before the first inaccessible one.
  */
 ULONG wosdbg_read_mem(ULONG ulAddr, UBYTE *pDst, ULONG ulLen);
@@ -72,6 +74,12 @@ ULONG wosdbg_read_mem(ULONG ulAddr, UBYTE *pDst, ULONG ulLen);
  * @return Number of bytes written before the first inaccessible one.
  */
 ULONG wosdbg_write_mem(ULONG ulAddr, const UBYTE *pSrc, ULONG ulLen);
+
+/**
+ * The memory ranges wosdbg_read_mem() and wosdbg_write_mem() accept.
+ * @return 1 and the bounds of range ulIndex, or 0 past the last one.
+ */
+ULONG wosdbg_get_range(ULONG ulIndex, ULONG *pLower, ULONG *pUpper);
 
 /** Name of an exception from its EXCF_* mask (or bit number). */
 const char *wosdbg_exc_name(ULONG ulExcId);

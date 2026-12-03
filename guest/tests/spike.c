@@ -61,6 +61,14 @@ int main(int argc, char **argv)
 		printf("wosdbg_init failed\nSPIKE FAIL\n");
 		return 20;
 	}
+	{
+		ULONG i, ulLower, ulUpper;
+
+		for(i = 0; wosdbg_get_range(i, &ulLower, &ulUpper); ++i) {
+			printf("range %lu: %08lx-%08lx\n", i, ulLower, ulUpper);
+		}
+		printf("main at %08lx\n", (ULONG)&main);
+	}
 	printf("handler installed; trapping\n");
 	fflush(stdout);
 

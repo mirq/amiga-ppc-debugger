@@ -15,7 +15,10 @@
 #include "wosdbg_int.h"
 #include <stdlib.h>
 #include <string.h>
+#include <exec/execbase.h>
+#include <exec/memory.h>
 #include <powerpc/powerpc_protos.h>
+#include <proto/exec.h>
 
 struct WosDbgState g_sWosDbg;
 
@@ -154,10 +157,128 @@ LONG wosdbg_stop_kind(void)
 	}
 }
 
-ULONG wosdbg_read_mem(ULONG ulAddr, UBYTE *pDst, ULONG ulLen)
+/* Memory the debugger may touch: the system's RAM and, where the PowerPC
+ * shares the Amiga's address space, chip memory and the Kickstart ROM.
+ * A read anywhere else does not always fault. On a PCI PowerPC card it can
+ * hang the machine or hit a device register, and gdb reads wild addresses
+ * on its own (unwinding past main). So everything else is refused. */
+#define WOSDBG_MAX_RANGES 24
+
+static struct {
+	ULONG ulLower;
+	ULONG ulUpper;
+} s_pRanges[WOSDBG_MAX_RANGES];
+static ULONG s_ulRangeCount;
+
+static void addRange(ULONG ulLower, ULONG ulUpper)
+{
+	if(s_ulRangeCount < WOSDBG_MAX_RANGES && ulLower < ulUpper) {
+		s_pRanges[s_ulRangeCount].ulLower = ulLower;
+		s_pRanges[s_ulRangeCount].ulUpper = ulUpper;
+		++s_ulRangeCount;
+	}
+}
+
+/* exec structures by offset: they are laid out for the 68k (2-byte
+ * alignment), and how the SDK's headers pack them for the PowerPC is not
+ * something to depend on here. */
+#define EXEC_MEMLIST 322 /* ExecBase.MemList.lh_Head */
+#define MH_SUCC 0
+#define MH_ATTRIBUTES 14
+#define MH_LOWER 20
+#define MH_UPPER 24
+#define WOSDBG_MEMF_PPC 0x2000UL
+
+static ULONG get32(ULONG ulAddr)
+{
+	const UBYTE *p = (const UBYTE *)ulAddr;
+
+	return (ULONG)p[0] << 24 | (ULONG)p[1] << 16 | (ULONG)p[2] << 8 | p[3];
+}
+
+/** Collects the ranges from exec's memory list. Task context only. */
+static void findRanges(void)
+{
+	/* Not *(4): on a PCI PowerPC card the PPC's address 4 is its own
+	 * memory, not the Amiga's. The startup code got SysBase from the 68k. */
+	ULONG ulFirst = get32((ULONG)SysBase + EXEC_MEMLIST);
+	ULONG ulHeader, ulGuard;
+	ULONG ulChipTop = 0;
+	ULONG ulOwnMemory = 0;
+
+	/* A card with memory of its own (MEMF_PPC: Sonnet and other PCI cards)
+	 * does not share the Amiga's low addresses: a read of address 0 never
+	 * comes back there. Only 32-bit RAM is touched on such a card. A
+	 * CyberStorm PPC or Blizzard PPC sees everything the 68k sees. */
+	ulHeader = ulFirst;
+	for(ulGuard = 0; ulGuard < WOSDBG_MAX_RANGES; ++ulGuard) {
+		if(!get32(ulHeader + MH_SUCC)) {
+			break;
+		}
+		if((get32(ulHeader + MH_ATTRIBUTES) >> 16) & WOSDBG_MEMF_PPC) {
+			ulOwnMemory = 1;
+		}
+		ulHeader = get32(ulHeader + MH_SUCC);
+	}
+
+	s_ulRangeCount = 0;
+	ulHeader = ulFirst;
+	for(ulGuard = 0; ulGuard < WOSDBG_MAX_RANGES; ++ulGuard) {
+		ULONG ulSucc = get32(ulHeader + MH_SUCC);
+		ULONG ulAttributes = get32(ulHeader + MH_ATTRIBUTES) >> 16;
+		ULONG ulLower = get32(ulHeader + MH_LOWER);
+		ULONG ulUpper = get32(ulHeader + MH_UPPER);
+
+		if(!ulSucc) {
+			break;
+		}
+		if(ulAttributes & MEMF_CHIP) {
+			if(ulUpper > ulChipTop) {
+				ulChipTop = ulUpper;
+			}
+		}
+		else if(!ulOwnMemory || ulLower >= 0x01000000UL) {
+			/* The header and what the system keeps below it are RAM too. */
+			addRange(ulLower & ~0xFFFFUL, ulUpper);
+		}
+		ulHeader = ulSucc;
+	}
+	if(!ulOwnMemory) {
+		addRange(0, ulChipTop);
+		addRange(0x00F80000UL, 0x01000000UL);
+	}
+}
+
+ULONG wosdbg_get_range(ULONG ulIndex, ULONG *pLower, ULONG *pUpper)
+{
+	if(ulIndex >= s_ulRangeCount) {
+		return 0;
+	}
+	*pLower = s_pRanges[ulIndex].ulLower;
+	*pUpper = s_pRanges[ulIndex].ulUpper;
+	return 1;
+}
+
+static ULONG rangeLeft(ULONG ulAddr)
 {
 	ULONG i;
 
+	for(i = 0; i < s_ulRangeCount; ++i) {
+		if(ulAddr >= s_pRanges[i].ulLower && ulAddr < s_pRanges[i].ulUpper) {
+			return s_pRanges[i].ulUpper - ulAddr;
+		}
+	}
+	return 0;
+}
+
+ULONG wosdbg_read_mem(ULONG ulAddr, UBYTE *pDst, ULONG ulLen)
+{
+	ULONG i;
+	ULONG ulLeft = rangeLeft(ulAddr);
+
+	if(ulLen > ulLeft) {
+		ulLen = ulLeft;
+	}
 	for(i = 0; i < ulLen; ++i) {
 		if(!wosdbg_peek8(ulAddr + i, &pDst[i])) {
 			break;
@@ -169,7 +290,11 @@ ULONG wosdbg_read_mem(ULONG ulAddr, UBYTE *pDst, ULONG ulLen)
 ULONG wosdbg_write_mem(ULONG ulAddr, const UBYTE *pSrc, ULONG ulLen)
 {
 	ULONG i;
+	ULONG ulLeft = rangeLeft(ulAddr);
 
+	if(ulLen > ulLeft) {
+		ulLen = ulLeft;
+	}
 	for(i = 0; i < ulLen; ++i) {
 		if(!wosdbg_poke8(ulAddr + i, pSrc[i])) {
 			break;
@@ -284,6 +409,7 @@ LONG wosdbg_init(LONG lMode)
 		}
 	}
 	psS->lMode = lMode;
+	findRanges();
 	switch(lMode) {
 		case WOSDBG_MODE_TCP:
 		case WOSDBG_MODE_SERIAL:
