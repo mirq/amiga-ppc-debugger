@@ -86,11 +86,17 @@ def target_command(target):
 
 
 class Session:
-    def __init__(self):
+    """One gdb. arch "ppc": a WarpOS program with the wosdbg agent; "m68k": a
+    68k program with the dbg68k agent. Each has its own gdb process, so one
+    of each can be open at the same time."""
+
+    def __init__(self, arch="ppc"):
+        self.arch = arch
         self.process = None
         self.lines = queue.Queue()
         self.token = 0
         self.elf = None
+        self.symbols = None
         self.bases = {}
         self.target = None
         self.running = False
@@ -105,14 +111,18 @@ class Session:
     def start(self):
         self.close()
         self.process = subprocess.Popen(
-            [config.gdb(), "-nx", "-q", "-i=mi3"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            [config.m68k_gdb() if self.arch == "m68k" else config.gdb(), "-nx", "-q", "-i=mi3"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True, bufsize=1, errors="replace",
         )
         self.lines = queue.Queue()
         threading.Thread(target=self._pump, args=(self.process, self.lines), daemon=True).start()
         self._drain(0.3)
-        for command in ("set pagination off", "set confirm off", "set width 0", "set architecture powerpc:common",
-                        "set endian big", "set remotetimeout 60", "set print pretty on"):
+        commands = ["set pagination off", "set confirm off", "set width 0", "set remotetimeout 60",
+                    "set print pretty on"]
+        if self.arch == "ppc":
+            commands += ["set architecture powerpc:common", "set endian big"]
+        for command in commands:
             self.console(command)
 
     @staticmethod
@@ -157,7 +167,12 @@ class Session:
         """Runs a gdb CLI command; returns its console output. Raises GdbError."""
         with self.lock:
             if not self.alive():
-                raise GdbError("no debug session: call debug_connect first")
+                raise GdbError(f"no {self.arch} debug session: call debug_connect or debug_launch_emu first"
+                               + (" (with cpu=m68k)" if self.arch == "m68k" else ""))
+            if self.running:
+                raise GdbError(f"the {self.arch} program is running: this works only while it is stopped. "
+                               "Call debug_wait for it to reach a breakpoint (if it waits for the other "
+                               "program, continue that one)")
             self.token += 1
             token = str(self.token)
             escaped = command.replace("\\", "\\\\").replace('"', '\\"')
@@ -210,6 +225,14 @@ class Session:
     def connect(self, target, elf_path, timeout=60):
         self.start()
         deadline = time.time() + timeout
+        if self.arch == "m68k" and target.startswith("tcp:") and target.count(":") == 1:
+            target += f":{config.M68K_DEFAULT_PORT}"
+        if self.arch == "m68k" and elf_path:
+            # The executable goes in before the connection: on connecting gdb asks the
+            # agent where the hunks were loaded (qOffsets) and relocates this file.
+            if not Path(elf_path).is_file():
+                raise GdbError(f"no such file: {elf_path}")
+            self.console(f"file {shlex.quote(str(elf_path))}", timeout=120)
         commands = target_command(target)
         for command in commands[:-1]:
             self.console(command)
@@ -225,8 +248,20 @@ class Session:
                 time.sleep(1.0)
         self.target = target
         self.running = False
-        info = {"target": target}
-        if elf_path:
+        info = {"target": target, "cpu": self.arch}
+        if self.arch == "m68k":
+            text = self.console("monitor offsets")
+            offsets = {key: int(value, 16) for key, value in re.findall(r"(\w+)=([0-9a-f]{8})", text)}
+            if "text" not in offsets:
+                raise GdbError(f"no dbg68k agent answers there (is it the PowerPC program's port?): {text!r}")
+            self.elf = None
+            self.symbols = str(elf_path) if elf_path else None
+            info["symbols"] = self.symbols
+            info["hunk_bases"] = {key: f"{value:#010x}" for key, value in offsets.items()}
+            if not offsets["text"]:
+                info["warning"] = ("the agent could not find the program's hunks: symbols are not relocated "
+                                   "(was the program started from a Shell or Workbench?)")
+        elif elf_path:
             info.update(self.load_symbols(elf_path))
         return info
 
@@ -234,8 +269,10 @@ class Session:
         text = self.console("monitor anchors")
         anchors = {key: int(value, 16) for key, value in re.findall(r"(\w+)=([0-9a-f]{8})", text)}
         if "text" not in anchors:
-            raise GdbError(f"the agent did not report its section anchors: {text!r}")
+            raise GdbError(f"the agent did not report its section anchors (is it the 68k program's port? "
+                           f"then pass cpu=m68k): {text!r}")
         self.elf = Elf(elf_path)
+        self.symbols = str(elf_path)
         self.bases = self.elf.bases(anchors)
         sections = " ".join(f"-s {section} {base:#x}" for section, base in self.bases.items())
         try:
@@ -263,6 +300,12 @@ class Session:
         self.console(command, timeout=30)
         if not self.running:
             # Some commands (finish) report the stop before the result.
+            return dict(self.where(), state="stopped")
+        return self.wait(timeout)
+
+    def wait(self, timeout):
+        """Waits for a running program: where it stopped, that it exited, or that it still runs."""
+        if not self.running:
             return dict(self.where(), state="stopped")
         stop = self.wait_stop(timeout)
         if stop is None:

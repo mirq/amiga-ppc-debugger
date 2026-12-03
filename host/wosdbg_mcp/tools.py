@@ -4,7 +4,7 @@ import os
 import time
 from pathlib import Path
 
-from . import config, crash, emu, gdbmi
+from . import config, crash, crash68k, emu, gdbmi
 from .elfsyms import ElfError
 
 INSTRUCTIONS = """wosdbg: source-level debugger and crash analyser for WarpOS (Amiga PowerPC) programs.
@@ -36,9 +36,10 @@ MODE. The program reads ENV:WOSDBG on the Amiga when it starts (setenv WOSDBG <v
   off               agent disabled
 
 WORKFLOW A - where does it crash (no debugger, one run):
-  1. Run the program with WOSDBG unset (emulator: emu_run with env {"WOSDBG": "log",
-     "WOSDBG_LOG": "Dev:wosdbg/crash.txt"}).
-  2. crash_symbolicate {elf, emu_file: "crash.txt"} (or report_path / report_text).
+  1. Run the program with WOSDBG unset (emulator: emu_run with env {"WOSDBG": "log"}).
+  2. crash_symbolicate {elf, emu_file: "T:wosdbg-crash.txt"} (or report_path / report_text).
+     In the emulator let programs write to T:, not to the shared drawer Dev:wosdbg: a PowerPC
+     program writing straight into the host directory can stall the emulator.
   3. Read exception + fault_address, then pc.source and disassembly, then backtrace.
 
 WORKFLOW B - live debugging in the emulator:
@@ -76,6 +77,25 @@ READING RESULTS. Run-control tools (debug_continue, debug_step, debug_wait) retu
   exited   - the program ended; the session is closed
 After a SIGSEGV/SIGILL/SIGBUS stop, inspect and then debug_kill: the program cannot usefully go on.
 
+68K PROGRAMS AND DEBUGGING BOTH SIDES. A 68k program gets the same treatment from the dbg68k agent:
+link libdbg68k.a, call dbg68k_init(DBG68K_MODE_AUTO, exit) first in main() and dbg68k_exit() at the end,
+build with m68k-amigaos-gcc -g -fno-omit-frame-pointer and do not strip (wos_build_info -> "m68k").
+Its mode is ENV:DBG68K: unset/log = crash report (T:dbg68k-crash.txt or ENV:DBG68K_LOG), tcp[:port] =
+wait for the debugger (default port 2160), tcplate, off. Every debug_* tool takes cpu: "ppc" (default)
+or "m68k"; the two sessions are separate gdbs and stay open together. To debug a PowerPC program and
+the 68k program it talks to:
+  1. debug_launch_emu {exe: server68k, cpu: "m68k"}        (hardware: start it with DBG68K=tcp, then
+     debug_connect {target: "tcp:AMIGA_IP:2160", elf: server68k, cpu: "m68k"})
+  2. debug_break {location: "handle_request", cpu: "m68k"}; debug_continue {cpu: "m68k", timeout: 2}
+     -> state "running": the 68k side now waits for work
+  3. debug_launch_emu {exe: client.wos, elf: client.debug.elf}; debug_break ...; debug_continue
+  4. When the PowerPC side calls the 68k side, debug_wait {cpu: "m68k"} returns "stopped" at the
+     breakpoint. Inspect it, debug_continue {cpu: "m68k"}, then debug_wait / debug_continue on ppc.
+While one side is stopped the other keeps running and blocks as soon as it needs an answer from the
+stopped one: a debug_continue that returns "running" on one side usually means the other side must
+be continued. For cpu=m68k "elf" is the unstripped 68k executable. 68k limits: TCP only, 68020+,
+m68k-amigaos-gcc hunk executables only, FPU registers not shown.
+
 LIMITS. A running program cannot be paused on demand: it stops only at a breakpoint, a crash or
 exit, so set breakpoints while it is stopped. Software breakpoints only, no watchpoints. Only the
 task that called wosdbg_init() is debugged. Only PowerPC code is visible, not 68k library code.
@@ -88,13 +108,19 @@ class ToolError(Exception):
 
 class Tools:
     def __init__(self):
-        self.session = gdbmi.Session()
+        # One gdb per CPU, so a 68k and a PowerPC program can be debugged side by side.
+        self.sessions = {"ppc": gdbmi.Session("ppc"), "m68k": gdbmi.Session("m68k")}
         self.shell_open = False
+
+    def _session(self, cpu):
+        if cpu not in self.sessions:
+            raise ToolError(f"cpu: 'ppc' or 'm68k', not {cpu!r}")
+        return self.sessions[cpu]
 
     # ---- status ------------------------------------------------------------------
 
     def wos_status(self):
-        out = {"toolchain": {}, "session": {}}
+        out = {"toolchain": {}}
         for name in ("gcc", "nm", "addr2line", "objdump", "readelf"):
             out["toolchain"][name] = os.path.exists(config.tool(name))
         try:
@@ -106,13 +132,18 @@ class Tools:
         except Exception as error:
             out["emulator"] = f"unknown: {error}"
         out["emulator_share"] = f"{config.EMU_SHARE / config.EMU_DRAWER} = {config.EMU_VOLUME}{config.EMU_DRAWER}"
-        session = self.session
-        out["session"] = {
-            "connected": session.alive() and session.target is not None,
-            "target": session.target,
-            "state": "running" if session.running else "stopped" if session.alive() and session.target else "none",
-            "symbols": session.elf.path if session.elf else None,
-        }
+        out["sessions"] = {}
+        for cpu, session in self.sessions.items():
+            out["sessions"][cpu] = {
+                "connected": session.alive() and session.target is not None,
+                "target": session.target,
+                "state": ("running" if session.running else "stopped") if session.alive() and session.target else "none",
+                "symbols": session.symbols,
+            }
+        try:
+            out["m68k_gdb"] = config.m68k_gdb()
+        except FileNotFoundError as error:
+            out["m68k_gdb"] = str(error)
         return out
 
     def wos_build_info(self):
@@ -132,17 +163,41 @@ class Tools:
             "makefile_warpos_note": "WOS_EXTRA_LIBS on the command line replaces the makefile's own value: "
                                     "append the project's libraries (-lz ...) after libwosdbg.a.",
             "outputs": {"exe": "bin/NAME.wos", "elf": "build/warpos/NAME.debug.elf (pass as 'elf' to the tools)"},
+            "m68k": self._m68k_build_info(),
+        }
+
+    @staticmethod
+    def _m68k_build_info():
+        guest = config.ROOT / "guest"
+        include, library = guest / "dbg68k", guest / "build" / "m68k" / "libdbg68k.a"
+        return {
+            "library": str(library),
+            "library_built": library.exists(),
+            "build_library": f"make -C {guest} m68k",
+            "include_dir": str(include),
+            "source": ['#include "dbg68k.h"',
+                       "dbg68k_init(DBG68K_MODE_AUTO, exit);   /* first statement of main(); reads ENV:DBG68K */",
+                       "dbg68k_exit();                         /* before the program ends, or atexit(dbg68k_exit) */",
+                       "dbg68k_break();                        /* optional: a breakpoint compiled in */"],
+            "compile_flags": f"-g -O1 -fno-omit-frame-pointer -I{include}   (m68k-amigaos-gcc; 68020 or better at run time)",
+            "link": f"-L{library.parent} -ldbg68k   (after the program's objects)",
+            "strip": "do NOT strip (-s) the executable used for debugging: gdb reads its symbols from it. "
+                     "Pass that same file as 'elf' with cpu=m68k. A stripped copy can run on the Amiga.",
+            "toolchains": "m68k-amigaos-gcc (bebbo), hunk output with STABS. ELF toolchains (Bartman's "
+                          "m68k-amiga-elf-gcc + elf2hunk) are not supported yet.",
         }
 
     # ---- crash reports -----------------------------------------------------------
 
     def crash_symbolicate(self, elf, report_path=None, report_text=None, emu_file=None):
         if emu_file:
-            report_text = emu.read_output(emu_file)
+            report_text = self._emu_text(emu_file)
         elif report_path:
             report_text = Path(report_path).read_text(errors="replace")
         if not report_text:
             raise ToolError("give report_path, report_text or emu_file")
+        if "DBG68K-CRASH" in report_text:
+            return crash68k.symbolicate(report_text, elf)
         return crash.symbolicate(report_text, elf)
 
     # ---- emulator ----------------------------------------------------------------
@@ -157,7 +212,7 @@ class Tools:
         return {"emulator": result, "config": str(config_path or config.EMU_CONFIG)}
 
     def emu_stop(self):
-        self.session.close()
+        self.close()
         self.shell_open = False
         return {"emulator": emu.stop()}
 
@@ -183,125 +238,150 @@ class Tools:
     def emu_deploy(self, path, name=None):
         return {"amiga_path": emu.deploy(path, name)}
 
+    def _emu_text(self, name):
+        """A file of the shared drawer, or (with a volume, e.g. T:x.txt) any Amiga file, fetched by a copy."""
+        if ":" in name:
+            self._shell()
+            return emu.fetch(name)
+        return emu.read_output(name)
+
     def emu_run(self, command, output="run.out", wait_for=None, timeout=20, env=None, new_shell=False):
-        """Types a command into the Shell with its output sent to a file in the shared drawer."""
+        """Types a command into the Shell; its output goes to T: and is copied out when it ends."""
         self._shell(new_shell)
         (emu.drawer() / output).unlink(missing_ok=True)
         for key, value in (env or {}).items():
             emu.type_line(f"setenv {key} {value}" if value != "" else f"unsetenv {key}")
             time.sleep(0.5)
-        emu.type_line(f"{command} >{output}")
-        text = emu.read_output(output, wait_for, float(timeout))
-        if wait_for is None:
-            time.sleep(min(float(timeout), 3))
-            text = emu.read_output(output)
-        return {"output": text[-8000:], "matched": (wait_for in text) if wait_for else None}
+        emu.type_line(f"{command} >T:{output}")
+        # Typed ahead: the Shell runs it when the command has ended.
+        emu.type_line(f"copy T:{output} {config.EMU_VOLUME}{config.EMU_DRAWER}/{output}")
+        deadline = time.time() + float(timeout)
+        while not (emu.drawer() / output).exists() and time.time() < deadline:
+            time.sleep(0.3)
+        time.sleep(0.5)
+        finished = (emu.drawer() / output).exists()
+        text = emu.read_output(output)
+        result = {"output": text[-8000:], "finished": finished,
+                  "matched": (wait_for in text) if wait_for else None}
+        if not finished:
+            result["note"] = (f"the command had not ended after {timeout} s; its output so far is in T:{output} "
+                              "on the Amiga and the Shell is busy (emu_type with new_shell for another one)")
+        return result
 
     def emu_read_file(self, name, wait_for=None, timeout=0):
-        return {"text": emu.read_output(name, wait_for, float(timeout))[-16000:]}
+        deadline = time.time() + float(timeout)
+        while True:
+            text = self._emu_text(name)
+            if wait_for is None or wait_for in text or time.time() >= deadline:
+                return {"text": text[-16000:]}
+            time.sleep(1.0)
 
     # ---- debugger ----------------------------------------------------------------
 
-    def debug_launch_emu(self, exe, elf, args="", port=config.DEFAULT_PORT, timeout=60):
+    def debug_launch_emu(self, exe, elf=None, args="", port=None, timeout=60, cpu="ppc"):
         """Deploys exe, starts it in the emulator waiting for gdb on a TCP port, and connects."""
+        session = self._session(cpu)
+        m68k = cpu == "m68k"
+        port = int(port or (config.M68K_DEFAULT_PORT if m68k else config.DEFAULT_PORT))
+        if not m68k and not elf:
+            raise ToolError("cpu=ppc needs elf: the build's *.debug.elf")
         self._shell()
         amiga_path = emu.deploy(exe)
         name = Path(exe).name
-        emu.type_line(f"setenv WOSDBG tcp:{port}")
+        emu.type_line(f"setenv {'DBG68K' if m68k else 'WOSDBG'} tcp:{port}")
         time.sleep(0.5)
-        emu.type_line(f"run >{name}.out {name} {args}".rstrip())
-        info = self.session.connect(f"tcp:127.0.0.1:{port}", elf, float(timeout))
+        # The redirection after the program's name is the program's; the one after "run" is run's own.
+        emu.type_line(f"run >NIL: {name} >T:{name}.out {args}".rstrip())
+        info = session.connect(f"tcp:127.0.0.1:{port}", elf or exe, float(timeout))
         info["program"] = amiga_path
-        info["output_file"] = f"{name}.out (emu_read_file)"
-        info.update(self.session.where())
+        info["output_file"] = f"T:{name}.out (read it with emu_read_file)"
+        info.update(session.where())
         return info
 
-    def debug_connect(self, target, elf=None, timeout=60):
-        info = self.session.connect(target, elf, float(timeout))
-        info.update(self.session.where())
+    def debug_connect(self, target, elf=None, timeout=60, cpu="ppc"):
+        info = self._session(cpu).connect(target, elf, float(timeout))
+        info.update(self._session(cpu).where())
         return info
 
-    def debug_break(self, location, condition=None, temporary=False):
+    def debug_break(self, location, condition=None, temporary=False, cpu="ppc"):
         command = ("tbreak " if temporary else "break ") + location
         if condition:
             command += f" if {condition}"
-        return {"result": self.session.console(command).strip()}
+        return {"result": self._session(cpu).console(command).strip()}
 
-    def debug_delete(self, number=None):
-        self.session.console(f"delete {number}" if number is not None else "delete")
-        return {"breakpoints": self.session.console("info breakpoints").strip()}
+    def debug_delete(self, number=None, cpu="ppc"):
+        self._session(cpu).console(f"delete {number}" if number is not None else "delete")
+        return {"breakpoints": self._session(cpu).console("info breakpoints").strip()}
 
-    def debug_breakpoints(self):
-        return {"breakpoints": self.session.console("info breakpoints").strip()}
+    def debug_breakpoints(self, cpu="ppc"):
+        return {"breakpoints": self._session(cpu).console("info breakpoints").strip()}
 
-    def debug_continue(self, timeout=30):
-        return self.session.resume("continue", float(timeout))
+    def debug_continue(self, timeout=30, cpu="ppc"):
+        return self._session(cpu).resume("continue", float(timeout))
 
-    def debug_wait(self, timeout=30):
-        if not self.session.running:
-            return dict(self.session.where(), state="stopped")
-        stop = self.session.wait_stop(float(timeout))
-        if stop is None:
-            return {"state": "running"}
-        return dict(self.session.where(), state="stopped")
+    def debug_wait(self, timeout=30, cpu="ppc"):
+        return self._session(cpu).wait(float(timeout))
 
-    def debug_step(self, kind="next", count=1, timeout=60):
+    def debug_step(self, kind="next", count=1, timeout=60, cpu="ppc"):
         if kind not in ("step", "next", "stepi", "nexti", "finish", "until"):
             raise ToolError("kind: step, next, stepi, nexti, finish or until")
         command = kind if kind in ("finish", "until") or int(count) == 1 else f"{kind} {int(count)}"
-        return self.session.resume(command, float(timeout))
+        return self._session(cpu).resume(command, float(timeout))
 
-    def debug_backtrace(self, limit=20, full=False):
-        return {"backtrace": self.session.console(f"backtrace {'full ' if full else ''}{int(limit)}", 120).strip()}
+    def debug_backtrace(self, limit=20, full=False, cpu="ppc"):
+        return {"backtrace": self._session(cpu).console(f"backtrace {'full ' if full else ''}{int(limit)}", 120).strip()}
 
-    def debug_locals(self, frame=None):
+    def debug_locals(self, frame=None, cpu="ppc"):
         if frame is not None:
-            self.session.console(f"frame {int(frame)}")
+            self._session(cpu).console(f"frame {int(frame)}")
         return {
-            "frame": self.session.console("frame").strip(),
-            "args": self.session.console("info args").strip(),
-            "locals": self.session.console("info locals").strip(),
+            "frame": self._session(cpu).console("frame").strip(),
+            "args": self._session(cpu).console("info args").strip(),
+            "locals": self._session(cpu).console("info locals").strip(),
         }
 
-    def debug_print(self, expression):
-        return {"value": self.session.console(f"print {expression}").strip()}
+    def debug_print(self, expression, cpu="ppc"):
+        return {"value": self._session(cpu).console(f"print {expression}").strip()}
 
-    def debug_registers(self, names=None):
-        return {"registers": self.session.console("info registers " + " ".join(names or [])).strip()}
+    def debug_registers(self, names=None, cpu="ppc"):
+        return {"registers": self._session(cpu).console("info registers " + " ".join(names or [])).strip()}
 
-    def debug_memory(self, address, count=64, unit="x", size="w"):
-        return {"memory": self.session.console(f"x/{int(count)}{unit}{size} {address}", 120).strip()}
+    def debug_memory(self, address, count=64, unit="x", size="w", cpu="ppc"):
+        return {"memory": self._session(cpu).console(f"x/{int(count)}{unit}{size} {address}", 120).strip()}
 
-    def debug_disassemble(self, location=None, count=12):
+    def debug_disassemble(self, location=None, count=12, cpu="ppc"):
         if location:
-            text = self.session.console(f"x/{int(count)}i {location}", 120)
+            text = self._session(cpu).console(f"x/{int(count)}i {location}", 120)
         else:
-            text = self.session.console(f"x/{int(count)}i $pc - 16", 120)
+            # 68k instructions vary in length: decoding cannot start before the pc.
+            start = "$pc" if cpu == "m68k" else "$pc - 16"
+            text = self._session(cpu).console(f"x/{int(count)}i {start}", 120)
         return {"disassembly": text.strip()}
 
-    def debug_source(self, location=None):
-        return {"source": self.session.console(f"list {location}" if location else "list").strip()}
+    def debug_source(self, location=None, cpu="ppc"):
+        return {"source": self._session(cpu).console(f"list {location}" if location else "list").strip()}
 
-    def debug_gdb(self, command, timeout=60):
-        return {"output": self.session.console(command, float(timeout)).strip()}
+    def debug_gdb(self, command, timeout=60, cpu="ppc"):
+        return {"output": self._session(cpu).console(command, float(timeout)).strip()}
 
-    def debug_kill(self):
+    def debug_kill(self, cpu="ppc"):
         try:
-            self.session.console("kill", 15)
+            self._session(cpu).console("kill", 15)
         except gdbmi.GdbError:
             pass
-        self.session.close()
+        self._session(cpu).close()
         return {"state": "killed"}
 
-    def debug_detach(self):
+    def debug_detach(self, cpu="ppc"):
         try:
-            self.session.console("detach", 15)
+            self._session(cpu).console("detach", 15)
         finally:
-            self.session.close()
+            self._session(cpu).close()
         return {"state": "detached", "note": "the program runs on; it waits for a debugger again if it stops"}
 
     def close(self):
-        self.session.close()
+        for session in self.sessions.values():
+            session.close()
 
 
 def _s(description, properties=None, required=()):
@@ -313,23 +393,25 @@ def _p(kind, description, **extra):
     return dict({"type": kind, "description": description}, **extra)
 
 
-ELF = _p("string", "Host path of the program's *.debug.elf (unstripped link output, same build as the exe).")
+ELF = _p("string", "The symbol file, from the same build as the program that runs. cpu=ppc: the *.debug.elf "
+                   "(unstripped link output). cpu=m68k: the unstripped 68k executable itself (built with -g).")
 TIMEOUT_RUN = _p("number", "Seconds to wait for the program to stop before returning state=running (default 30).")
 
 SPECS = {
     "wos_status": _s(
-        "Check the setup before anything else: cross toolchain tools found, which gdb is used, whether the "
-        "emulator runs, the host directory shared with the emulator, and the debug session (connected, "
-        "target, running/stopped, loaded symbols). No arguments."),
+        "Check the setup before anything else: cross toolchain tools found, which gdbs are used, whether the "
+        "emulator runs, the host directory shared with the emulator, and both debug sessions, ppc and m68k "
+        "(connected, target, running/stopped, loaded symbols). No arguments."),
 
     "wos_build_info": _s(
-        "How to build a WarpOS program so it can be debugged: the exact include directory, library path, "
+        "How to build a program so it can be debugged, WarpOS and (under 'm68k') 68k: the exact include directory, library path, "
         "source lines to add, compiler flags and the ready-to-run make command for a Makefile.warpos, with "
         "this installation's paths; also whether libwosdbg.a is built yet. Call it before the first debug "
         "build of a project. No arguments."),
 
     "crash_symbolicate": _s(
-        "Post-mortem analysis. Turns a WOSDBG-CRASH report (written by the program when it crashes with "
+        "Post-mortem analysis (also for a 68k program's DBG68K-CRASH report: then elf is the unstripped 68k "
+        "executable and the backtrace is a stack scan). Turns a WOSDBG-CRASH report (written by the program when it crashes with "
         "ENV:WOSDBG unset or 'log') into: exception name, fault_address and read/write, pc and lr as "
         "function + file:line, all registers, section load addresses, a backtrace (frame 'lr' is the real "
         "caller when frame 0 is a leaf function) and disassembly around the pc. Needs no debug session. "
@@ -337,8 +419,8 @@ SPECS = {
         {"elf": ELF,
          "report_path": _p("string", "Host path of a file containing the report."),
          "report_text": _p("string", "The report text itself (from 'WOSDBG-CRASH' to 'WOSDBG-END')."),
-         "emu_file": _p("string", "File name in the emulator's shared drawer, e.g. 'crash.txt' when "
-                                  "WOSDBG_LOG was Dev:wosdbg/crash.txt.")},
+         "emu_file": _p("string", "The report inside the emulator: 'T:wosdbg-crash.txt' (PowerPC default) or "
+                                  "'T:dbg68k-crash.txt' (68k default); fetched with a Shell copy.")},
         ["elf"]),
 
     "emu_start": _s(
@@ -372,40 +454,41 @@ SPECS = {
          "name": _p("string", "Name on the Amiga side (default: the file's own name).")},
         ["path"]),
     "emu_run": _s(
-        "Run a Shell command in the emulator and return what it printed. The command's output is "
-        "redirected to a file in the shared drawer and read back. Use it to run a program without the "
-        "debugger (e.g. to produce a crash report). The Shell stays busy until the command ends.",
+        "Run a Shell command in the emulator, wait for it to end and return what it printed (the output "
+        "goes to T: and is copied out afterwards). Use it to run a program without the debugger, e.g. to "
+        "produce a crash report. 'finished' is false if it had not ended in time.",
         {"command": _p("string", "Command line without redirection, e.g. 'crashtest.wos wild'."),
-         "output": _p("string", "Output file name in the shared drawer (default run.out)."),
-         "wait_for": _p("string", "Return as soon as the output contains this text (e.g. 'WOSDBG-END')."),
-         "timeout": _p("number", "Seconds to wait for wait_for (default 20). Without wait_for: up to 3 s."),
-         "env": _p("object", "ENV variables to set first; \"\" unsets. E.g. {\"WOSDBG\": \"log\", "
-                             "\"WOSDBG_LOG\": \"Dev:wosdbg/crash.txt\"}."),
+         "output": _p("string", "Name for the output file (default run.out)."),
+         "wait_for": _p("string", "Text expected in the output; 'matched' says whether it was there."),
+         "timeout": _p("number", "Seconds to wait for the command to end (default 20)."),
+         "env": _p("object", "ENV variables to set first; \"\" unsets. E.g. {\"WOSDBG\": \"log\"}."),
          "new_shell": _p("boolean", "Open a fresh Shell first.")},
         ["command"]),
     "emu_read_file": _s(
-        "Read a text file from the emulator's shared drawer (program output, logs, a crash report); "
-        "returns the last 16000 characters.",
-        {"name": _p("string", "File name in the shared drawer, e.g. 'prog.wos.out'."),
-         "wait_for": _p("string", "Wait until the file contains this text."),
+        "Read a text file from the emulator; returns the last 16000 characters. A name with a volume "
+        "(T:prog.wos.out, T:wosdbg-crash.txt, Work:log.txt) is fetched with a Shell copy, so the Shell "
+        "must be free; a plain name is read from the shared drawer (Dev:wosdbg).",
+        {"name": _p("string", "E.g. 'T:prog.wos.out' (a launched program's output) or 'notes.txt'."),
+         "wait_for": _p("string", "Keep reading until the file contains this text."),
          "timeout": _p("number", "Seconds to wait for wait_for (default 0).")},
         ["name"]),
 
     "debug_launch_emu": _s(
         "Start a debug session in the emulator in one step: copies the exe to the shared drawer, sets "
-        "ENV:WOSDBG=tcp:PORT, starts the program in the background, connects gdb and loads symbols. "
-        "Returns with the program STOPPED inside wosdbg_init(), before the rest of main(): set breakpoints "
-        "now, then debug_continue. The program's output goes to NAME.out (read with emu_read_file). "
+        "ENV:WOSDBG=tcp:PORT (cpu=m68k: ENV:DBG68K), starts the program in the background, connects gdb and "
+        "loads symbols. Call it once per program to debug a PowerPC and a 68k program together. "
+        "Returns with the program STOPPED inside wosdbg_init() / dbg68k_init(), before the rest of main(): set breakpoints "
+        "now, then debug_continue. The program's output goes to T:NAME.out (read with emu_read_file). "
         "Needs emu_start first.",
-        {"exe": _p("string", "Host path of the WarpOS executable (.wos)."),
+        {"exe": _p("string", "Host path of the executable: the .wos (cpu=ppc) or the 68k program (cpu=m68k)."),
          "elf": ELF,
          "args": _p("string", "Command-line arguments for the program."),
-         "port": _p("number", "TCP port (default 2159); change it if a previous program still holds it."),
+         "port": _p("number", "TCP port (default 2159, cpu=m68k: 2160); change it if a previous program still holds it."),
          "timeout": _p("number", "Seconds to wait for the program to load and listen (default 60).")},
         ["exe", "elf"]),
     "debug_connect": _s(
         "Attach to a program that is already waiting for the debugger (started with ENV:WOSDBG tcp, serial "
-        "or raw, or crashed in a *late mode) and load symbols. Use it for real hardware, or to re-attach "
+        "or raw - cpu=m68k: ENV:DBG68K tcp, default port 2160 - or crashed in a *late mode) and load symbols. Use it for real hardware, or to re-attach "
         "after debug_detach. Returns where the program is stopped. Replaces any existing session.",
         {"target": _p("string", "Where the agent is: 'tcp:HOST:PORT' (WOSDBG=tcp, default port 2159); "
                                 "'sshtcp:USER@GATEWAY:AMIGA_IP[:PORT]' (the same through an ssh host, for an Amiga "
@@ -490,4 +573,12 @@ SPECS = {
                        "session. If it stops later (crash, wosdbg_break) it waits for debug_connect again."),
 }
 
-ERRORS = (ToolError, gdbmi.GdbError, emu.EmuError, crash.CrashError, ElfError, OSError, ValueError)
+CPU = _p("string", "Which program this call is for: 'ppc' (default) = the WarpOS program (wosdbg agent), "
+                   "'m68k' = the 68k program (dbg68k agent). The two sessions are independent and can be "
+                   "open at the same time.", enum=["ppc", "m68k"])
+for _name, _spec in SPECS.items():
+    if _name.startswith("debug_"):
+        _spec["schema"]["properties"]["cpu"] = CPU
+SPECS["debug_launch_emu"]["schema"]["required"] = ["exe"]
+
+ERRORS = (ToolError, gdbmi.GdbError, emu.EmuError, crash.CrashError, crash68k.Crash68kError, ElfError, OSError, ValueError)

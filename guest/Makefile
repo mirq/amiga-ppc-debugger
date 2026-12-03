@@ -27,12 +27,45 @@ LIB_SRCS := wosdbg/wosdbg_core.c wosdbg/wosdbg_crashlog.c \
 LIB_OBJS := $(addprefix $(OBJDIR)/,$(addsuffix .o,$(basename $(LIB_SRCS))))
 LIB := $(OBJDIR)/libwosdbg.a
 
-TESTS := spike crashtest iotest
+TESTS := spike crashtest iotest pairppc
 TEST_EXES := $(addprefix $(OBJDIR)/,$(addsuffix .wos,$(TESTS)))
 
 .DEFAULT_GOAL := all
-.PHONY: all clean
-all: $(LIB) $(TEST_EXES)
+.PHONY: all clean m68k
+all: $(LIB) $(TEST_EXES) m68k
+
+# ---- dbg68k: the 68k agent (m68k-amigaos-gcc, libnix) ------------------
+M68K_PREFIX ?= /opt/amiga/bin/m68k-amigaos-
+M68K_CC := $(M68K_PREFIX)gcc
+M68K_AR := $(M68K_PREFIX)ar
+M68K_DIR := $(OBJDIR)/m68k
+# -g: gdb reads the STABS straight from the (unstripped) hunk executable.
+M68K_CFLAGS := -m68020 -O1 -g -noixemul -ffreestanding -fno-builtin \
+	-fomit-frame-pointer -Wall -Wextra -Idbg68k
+M68K_LIB_SRCS := dbg68k/dbg68k_core.c dbg68k/dbg68k_rsp.c \
+	dbg68k/dbg68k_io.c dbg68k/dbg68k_crashlog.c dbg68k/dbg68k_asm.S
+M68K_LIB_OBJS := $(addprefix $(M68K_DIR)/,$(addsuffix .o,$(basename $(notdir $(M68K_LIB_SRCS)))))
+M68K_LIB := $(M68K_DIR)/libdbg68k.a
+M68K_TESTS := $(M68K_DIR)/test68k.exe $(M68K_DIR)/pair68k.exe
+
+m68k: $(M68K_LIB) $(M68K_TESTS)
+
+$(M68K_DIR)/%.o: dbg68k/%.c dbg68k/dbg68k.h dbg68k/dbg68k_int.h
+	@mkdir -p $(dir $@)
+	$(M68K_CC) $(M68K_CFLAGS) -c $< -o $@
+
+$(M68K_DIR)/%.o: dbg68k/%.S
+	@mkdir -p $(dir $@)
+	$(M68K_CC) $(M68K_CFLAGS) -c $< -o $@
+
+$(M68K_LIB): $(M68K_LIB_OBJS)
+	@rm -f $@
+	$(M68K_AR) rcs $@ $^
+
+# The program itself keeps frame pointers: gdb then unwinds every frame.
+$(M68K_DIR)/%.exe: tests68k/%.c $(M68K_LIB)
+	$(M68K_CC) -m68020 -O1 -g -noixemul -fno-omit-frame-pointer -Wall -Idbg68k \
+		$< -o $@ -L$(M68K_DIR) -ldbg68k
 
 $(ELF2WARPOS): warpos/elf2warpos/elf2warpos.c warpos/elf2warpos/stub.inc
 	@mkdir -p $(dir $@)

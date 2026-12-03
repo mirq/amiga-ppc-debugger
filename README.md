@@ -4,6 +4,11 @@ Source-level debugging and crash analysis for WarpOS (Amiga PowerPC)
 programs, on an emulator and on real hardware, for AI agents (MCP) and for
 people (plain gdb).
 
+A 68k program gets the same from a second agent, **libdbg68k**, and the
+server keeps one debug session per CPU. So a WarpOS program and the 68k
+program it talks to can be debugged side by side (see "68k programs, and
+both sides at once").
+
 Three parts:
 
 - `guest/` — **libwosdbg**, a small agent linked into the program. It installs
@@ -73,6 +78,66 @@ real paths.
 
 A release build leaves the variables out. Then either keep linking the
 library or put the `wosdbg_init()` call under an `#ifdef`.
+
+## 68k programs, and both sides at once
+
+`guest/dbg68k/` is the 68k counterpart of the agent. It hooks the task's
+`tc_TrapCode`, uses no C library, and speaks the same protocol to
+`m68k-amigaos-gdb`.
+
+1. `make -C guest m68k` builds `guest/build/m68k/libdbg68k.a`.
+2. In the program:
+
+   ```c
+   #include "dbg68k.h"
+
+   int main(void)
+   {
+   	dbg68k_init(DBG68K_MODE_AUTO, exit);	/* first statement; reads ENV:DBG68K */
+   	...
+   	dbg68k_exit();				/* before the program ends */
+   }
+   ```
+
+   The second argument is what ends the program when the debugger kills it
+   or it has crashed: `exit`, or a cleanup function of your own.
+3. Build with `m68k-amigaos-gcc -g -O1 -fno-omit-frame-pointer
+   -I<repo>/guest/dbg68k`, link `-L<repo>/guest/build/m68k -ldbg68k`, and
+   don't strip. gdb reads the symbols from the executable itself, so the
+   file given to the tools as `elf` is the unstripped program.
+
+`ENV:DBG68K` picks the mode: unset or `log` (crash report in
+`T:dbg68k-crash.txt`, or the file in `ENV:DBG68K_LOG`), `tcp[:port]` (wait
+for gdb, default port 2160), `tcplate[:port]`, `off`.
+
+Every `debug_*` tool takes `cpu`: `"ppc"` (default) or `"m68k"`. The two
+sessions are separate gdbs and stay open together:
+
+```
+debug_launch_emu {exe: "server68k", cpu: "m68k"}
+debug_break      {location: "handle_request", cpu: "m68k"}
+debug_continue   {cpu: "m68k", timeout: 2}        -> running: waits for work
+debug_launch_emu {exe: "client.wos", elf: "client.debug.elf"}
+debug_break      {location: "send_request"}
+debug_continue   {}                                -> stopped in send_request
+debug_continue   {timeout: 3}                      -> running: waits for the 68k
+debug_wait       {cpu: "m68k"}                     -> stopped in handle_request
+```
+
+While one side is stopped the other runs on, and blocks when it needs an
+answer from the stopped one. On hardware: start the 68k program with
+`DBG68K=tcp`, then `debug_connect {target: "tcp:AMIGA_IP:2160", elf: ...,
+cpu: "m68k"}`.
+
+Plain gdb: `m68k-amigaos-gdb prog`, then `target remote HOST:2160`. The
+agent answers gdb's `qOffsets` with the addresses of the code, data and BSS
+hunks, so the symbols are relocated without further commands (gdb prints a
+warning about "unsupported offsets" and applies them all the same).
+
+68k limits: TCP only; 68020 or better; hunk executables from
+m68k-amigaos-gcc (bebbo) only, not ELF toolchains with elf2hunk; FPU
+registers are not shown; the crash report's backtrace is a scan of the stack
+for return addresses.
 
 `ENV:WOSDBG` on the Amiga picks the mode:
 
@@ -149,8 +214,18 @@ mounted as `Dev:` (`~/Amiberry/share/Dev/wosdbg` = `Dev:wosdbg`).
   (amiga-bridge), stop it first (`status`, `break N C`): with nobody reading
   the port it starves 68k tasks, and PPC programs stall for seconds.
 
-`python3 host/tests/e2e_emu.py` checks the whole chain against the emulator
-(about three minutes).
+Programs under test should write to `T:` and not into `Dev:wosdbg`: a
+PowerPC program writing straight into the host directory now and then stalls
+under Amiberry. `emu_run` and `debug_launch_emu` send output to `T:`, and
+`emu_read_file {name: "T:..."}` fetches such a file with a Shell `copy`.
+
+Tests against the emulator, two to three minutes each:
+
+- `python3 host/tests/e2e_emu.py`: a PowerPC program, crash report and live.
+- `python3 host/tests/e2e_both.py`: a 68k and a PowerPC program debugged
+  side by side.
+- `python3 host/tests/e2e_pair.py`: a PowerPC client calling a 68k server
+  over a message port, one request followed across both debuggers and back.
 
 ## Tested, and not yet
 
@@ -158,11 +233,19 @@ mounted as `Dev:` (`~/Amiberry/share/Dev/wosdbg` = `Dev:wosdbg`).
 crash reports, TCP and raw-serial debugging, breakpoints, stepping,
 backtraces, locals.
 
-Known problem there: a PPC program now and then stalls in a 68k call (also
-programs without the agent), most often the first program after boot or
-during file output to the shared host directory. The e2e test then fails
-with a timeout, about three runs in ten. Restart the emulator
-(`emu_start {restart: true}`) and run again.
+The 68k agent and the two-CPU sessions are tested there too (`e2e_both.py`,
+`e2e_pair.py`), and only there: not on real hardware yet, where the 68060's
+exception frames are the part to watch.
+
+Known problem there: a PowerPC program now and then stalls when it writes
+files into the shared host directory (also programs without the agent). The
+tools therefore keep program output in `T:`. The same happens, less often,
+to a network call the PowerPC agent makes: the debugger's packet has
+arrived but the agent is not woken, and the tool times out. About one run
+in five of `e2e_pair.py` ends that way (polling the socket instead of
+blocking did not change the rate). Restart the emulator
+(`emu_start {restart: true}`) and run again. The 68k agent has not shown
+this.
 
 **Real hardware**: A4000, TF4060, TF Pi, a PowerPC card on a Prometheus PCI
 board, powerpc.library 17.15 (12/22/2024). The full record, with timings and

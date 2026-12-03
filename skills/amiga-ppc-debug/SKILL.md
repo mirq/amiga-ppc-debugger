@@ -1,6 +1,6 @@
 ---
 name: amiga-ppc-debug
-description: Debug WarpOS (Amiga PowerPC) programs with the wosdbg agent and the wosdbg MCP server - symbolicate a crash report to file:line, or run a live gdb session (breakpoints, stepping, backtrace, locals) against Amiberry or a real CyberStorm PPC / Blizzard PPC / Sonnet over TCP, a serial cable or TF Pi's serial channel. Use it whenever a WarpOS/PPC program crashes, hangs, shows a WarpOS exception requester, gives wrong results that need stepping through, when the user says "debug the wos build", "why does the PPC version crash", "get a backtrace", "attach gdb to the Amiga", "symbolicate this crash", "wosdbg", or pastes a WOSDBG-CRASH report or a crash PC from a .wos program.
+description: Debug WarpOS (Amiga PowerPC) programs, 68k AmigaOS programs, or both at once (a PPC program and the 68k program it talks to) with the wosdbg/dbg68k agents and the wosdbg MCP server - symbolicate a crash report to file:line, or run a live gdb session (breakpoints, stepping, backtrace, locals) against Amiberry or a real CyberStorm PPC / Blizzard PPC / Sonnet over TCP, a serial cable or TF Pi's serial channel. Use it whenever a WarpOS/PPC program crashes, hangs, shows a WarpOS exception requester, gives wrong results that need stepping through, when the user says "debug the wos build", "why does the PPC version crash", "get a backtrace", "attach gdb to the Amiga", "symbolicate this crash", "wosdbg", "debug the 68k side", "debug both programs", or pastes a WOSDBG-CRASH or DBG68K-CRASH report or a crash PC from a .wos program.
 ---
 
 # Debugging WarpOS programs
@@ -142,7 +142,47 @@ Rules that save time:
 - `debug_gdb` runs any other gdb command (`watch` is not supported;
   `finish`, `until`, `info frame`, `ptype`, `x/s` are).
 
-## 5. New board or new powerpc.library: run the spike
+## 5. A 68k program, or both sides at once
+
+The 68k agent is `libdbg68k.a` (`make -C guest m68k`; `wos_build_info`
+gives the lines under `m68k`):
+
+- Source: `#include "dbg68k.h"`, `dbg68k_init(DBG68K_MODE_AUTO, exit);`
+  first in `main()`, `dbg68k_exit();` before it ends.
+- Build: `m68k-amigaos-gcc -g -O1 -fno-omit-frame-pointer
+  -I.../guest/dbg68k`, link `-L.../guest/build/m68k -ldbg68k`, no `-s`.
+  The unstripped executable is its own symbol file: pass it as `elf`.
+- Mode: `ENV:DBG68K` = unset/`log` (report in `T:dbg68k-crash.txt`),
+  `tcp[:port]` (default 2160), `tcplate`, `off`.
+- Every `debug_*` tool takes `cpu: "m68k"`; without it the call goes to the
+  PowerPC session.
+
+A PowerPC program calling a 68k one (message port, library, shared data):
+
+```
+debug_launch_emu {exe: server68k, cpu: "m68k"}
+debug_break {location: "handle_request", cpu: "m68k"}
+debug_continue {cpu: "m68k", timeout: 2}     # "running" is right: it waits for work
+debug_launch_emu {exe: client.wos, elf: client.debug.elf}
+debug_break {location: "send_request"}
+debug_continue {}                            # stopped before the call
+debug_continue {timeout: 3}                  # "running": blocked on the 68k side
+debug_wait {cpu: "m68k"}                     # stopped in handle_request: inspect the request
+debug_continue {cpu: "m68k", timeout: 2}     # answer goes back
+debug_wait {}                                # the PowerPC side stops at its next breakpoint
+```
+
+A side that is running cannot be changed: `debug_break` and friends answer
+"the ... program is running". When a `debug_continue` returns `running`,
+ask which side it waits for and continue that one. Start the server first,
+so its port exists when the client looks for it. Memory one side allocates
+is visible to the other's debugger at the same address (print the pointer on
+one side, `debug_memory` it on the other).
+
+In the emulator, have programs write to `T:`, not `Dev:wosdbg`; read with
+`emu_read_file {name: "T:prog.out"}`.
+
+## 6. New board or new powerpc.library: run the spike
 
 Before trusting the agent on hardware it has not run on, copy
 `guest/build/spike.wos` there and run it. `SPIKE PASS` means the handler
@@ -155,6 +195,9 @@ differently: stop and report the printed lines; do not debug with it.
 | Symptom | Cause / fix |
 |---|---|
 | Hardware: every tool times out after one bad session | The program is still on the Amiga, stuck or waiting: reboot it, then start again |
+| `the agent did not report its section anchors (is it the 68k program's port?...` / `no dbg68k agent answers there` | `cpu` and port don't match: PowerPC is 2159 with cpu=ppc, 68k is 2160 with cpu=m68k |
+| 68k: breakpoints land in the wrong place, `No symbol table` | The file given as `elf` is stripped or from another build; it must be the unstripped executable that runs |
+| 68k backtrace stops after one or two frames | Built without `-fno-omit-frame-pointer` |
 | `cannot reach the agent at tcp:...` | Program not started, `WOSDBG` not set in that Shell, no bsdsocket.library, or another program still holds port 2159 (`setenv WOSDBG tcp:2160`) |
 | `the agent did not report its section anchors` | The program does not link libwosdbg, or something else answers on that port |
 | `has no symbol wosdbg_anchor_...` | The ELF given is not a debug ELF of a program linked with libwosdbg |

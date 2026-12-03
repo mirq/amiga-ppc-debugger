@@ -22,6 +22,8 @@ EMU_VOLUME = _env("EMU_VOLUME", "Dev:")
 EMU_BOOT_SECONDS = float(_env("EMU_BOOT_SECONDS", "38"))
 SCRATCH = Path(_env("SCRATCH", "/tmp/wosdbg-mcp"))
 DEFAULT_PORT = 2159
+M68K_DEFAULT_PORT = 2160
+M68K_PREFIX = _env("M68K_PREFIX", "/opt/amiga/bin/m68k-amigaos-")
 
 
 def tool(name):
@@ -43,3 +45,16 @@ def gdb():
     raise FileNotFoundError(
         "no PowerPC-capable gdb: run tools/setup-gdb.sh, install gdb-multiarch, or set WOSDBG_GDB"
     )
+
+
+def m68k_tool(name):
+    """Full path of a 68k binutils tool (addr2line, objcopy, nm)."""
+    return M68K_PREFIX + name
+
+
+def m68k_gdb():
+    """The gdb for 68k hunk executables (it reads their STABS): WOSDBG_M68K_GDB or m68k-amigaos-gdb."""
+    candidate = os.environ.get("WOSDBG_M68K_GDB") or M68K_PREFIX + "gdb"
+    if Path(candidate).exists():
+        return candidate
+    raise FileNotFoundError(f"no 68k gdb at {candidate}: install m68k-amigaos-gdb (bebbo's amiga-gcc) or set WOSDBG_M68K_GDB")

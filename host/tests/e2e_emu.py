@@ -30,7 +30,8 @@ class Client:
         self.process.stdin.flush()
         return json.loads(self.process.stdout.readline())["result"]
 
-    def call(self, name, **arguments):
+    def call(self, tool, **arguments):
+        name = tool
         result = self.request("tools/call", {"name": name, "arguments": arguments})
         value = json.loads(result["content"][0]["text"])
         print(f"--- {name} {arguments}\n{json.dumps(value, indent=1)[:1800]}")
@@ -55,8 +56,8 @@ def main():
     # 1. post-mortem
     client.call("emu_deploy", path=exe)
     client.call("emu_run", command="crashtest.wos wild", output="crash.out", wait_for="WOSDBG-END", timeout=40,
-                env={"WOSDBG": "log", "WOSDBG_LOG": "Dev:wosdbg/crash.txt"})
-    report = client.call("crash_symbolicate", elf=elf, emu_file="crash.txt")
+                env={"WOSDBG": "log", "WOSDBG_LOG": ""})
+    report = client.call("crash_symbolicate", elf=elf, emu_file="T:wosdbg-crash.txt")
     expect(report["exception"]["name"] == "data access", "the crash is a data access exception")
     expect(report["fault_address"] == "0xdeadbeec", "fault address")
     expect(any("crashtest.c:22" in line for line in report["pc"].get("source", [])), "pc resolves to crashtest.c:22")

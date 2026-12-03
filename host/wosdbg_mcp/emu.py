@@ -100,3 +100,25 @@ def read_output(name, wait_for=None, timeout=0):
         if wait_for is None or wait_for in text or time.time() >= deadline:
             return text
         time.sleep(0.5)
+
+
+def fetch(amiga_path, timeout=15):
+    """Text of a file anywhere on the Amiga: a Shell 'copy' brings it to the shared drawer.
+
+    Programs under test write to T: (RAM) and not to the shared drawer: a PowerPC
+    program writing straight into the host directory now and then stalls the emulator.
+    The Shell must be free (programs started with 'run' leave it free)."""
+    name = "fetch-" + "".join(c if c.isalnum() or c in "._-" else "_" for c in amiga_path.split(":")[-1].split("/")[-1])
+    target = drawer() / name
+    target.unlink(missing_ok=True)
+    type_line(f"copy {amiga_path} {config.EMU_VOLUME}{config.EMU_DRAWER}/{name}")
+    deadline = time.time() + timeout
+    size = -1
+    while time.time() < deadline:
+        time.sleep(0.4)
+        if target.exists():
+            now = target.stat().st_size
+            if now == size:
+                return target.read_text(errors="replace")
+            size = now
+    return target.read_text(errors="replace") if target.exists() else ""
